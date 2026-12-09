@@ -26,7 +26,10 @@ jobs:
             - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: platform-tools
+          packages: |
+  platform-tools
+  platforms;android-37
+  build-tools;37.0.0
 
       - name: Prepare Gradle
         run: chmod +x ./gradlew

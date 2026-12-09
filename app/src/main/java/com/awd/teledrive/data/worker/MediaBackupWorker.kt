@@ -215,14 +215,25 @@ class MediaBackupWorker(
         driveRepository: DriveRepository,
         transferRepository: TransferRepository
     ): Boolean {
-        val oldIds = transferRepository.transfers.value.keys.toSet()
         driveRepository.uploadFile(file.absolutePath, file.name)
+
+        // First observe a newly active transfer for this local file. Requiring an
+        // active state avoids treating an old Completed row as a fresh upload.
+        val started = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+            transferRepository.transfers.first { transfers ->
+                transfers.values.any { transfer ->
+                    transfer.localPath == file.absolutePath &&
+                        transfer.status != TransferRepository.Status.COMPLETED &&
+                        transfer.status != TransferRepository.Status.FAILED &&
+                        transfer.status != TransferRepository.Status.CANCELLED
+                }
+            }
+        } ?: return false
 
         val terminal = withTimeoutOrNull(UPLOAD_TIMEOUT_MS) {
             transferRepository.transfers.first { transfers ->
                 transfers.values.any { transfer ->
                     transfer.localPath == file.absolutePath &&
-                        transfer.remoteUniqueId !in oldIds &&
                         (transfer.status == TransferRepository.Status.COMPLETED ||
                             transfer.status == TransferRepository.Status.FAILED ||
                             transfer.status == TransferRepository.Status.CANCELLED ||
@@ -230,7 +241,6 @@ class MediaBackupWorker(
                 }
             }.values.firstOrNull { transfer ->
                 transfer.localPath == file.absolutePath &&
-                    transfer.remoteUniqueId !in oldIds &&
                     (transfer.status == TransferRepository.Status.COMPLETED ||
                         transfer.status == TransferRepository.Status.FAILED ||
                         transfer.status == TransferRepository.Status.CANCELLED ||

@@ -2,27 +2,40 @@ package com.awd.teledrive.data.worker
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
-import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import com.awd.teledrive.MainActivity
 import com.awd.teledrive.R
+import com.awd.teledrive.core.utils.FileUtils
 import com.awd.teledrive.data.repository.DriveRepository
+import com.awd.teledrive.data.repository.TransferRepository
 import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
 import dagger.hilt.components.SingletonComponent
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.security.MessageDigest
 
+/**
+ * Resumable, foreground media backup.
+ *
+ * A file is recorded as backed up only after TDLib reports a terminal
+ * Completed state. This prevents a queued SendMessage from being mistaken
+ * for a completed cloud upload.
+ */
 class MediaBackupWorker(
     context: Context,
     workerParams: WorkerParameters
@@ -31,90 +44,230 @@ class MediaBackupWorker(
     companion object {
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "backup_channel"
+        private const val COMPLETED_KEYS = "backup_completed_keys"
+        private const val HISTORY_KEY = "backup_history"
+        private const val MAX_HISTORY = 100
+        private const val MAX_TRACKED_FILES = 5000
+        private const val UPLOAD_TIMEOUT_MS = 30L * 60L * 1000L
+        private const val SESSION_TIMEOUT_MS = 2L * 60L * 1000L
     }
 
     @EntryPoint
     @InstallIn(SingletonComponent::class)
     interface MediaBackupWorkerEntryPoint {
         fun driveRepository(): DriveRepository
+        fun transferRepository(): TransferRepository
         fun secureSettings(): SecureSettings
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val entryPoint = EntryPointAccessors.fromApplication(
+            applicationContext,
+            MediaBackupWorkerEntryPoint::class.java
+        )
+        val driveRepository = entryPoint.driveRepository()
+        val transferRepository = entryPoint.transferRepository()
+        val secureSettings = entryPoint.secureSettings()
+
         try {
-            setForeground(createForegroundInfo(0, 0))
-            
-            val entryPoint = EntryPointAccessors.fromApplication(
-                applicationContext,
-                MediaBackupWorkerEntryPoint::class.java
-            )
-            val driveRepository = entryPoint.driveRepository()
-            val secureSettings = entryPoint.secureSettings()
-            
+            setForeground(createForegroundInfo("Preparing backup", 0, 0, 0, true))
+
             val backupFolders = secureSettings.getStringList("backup_folders")
-            if (backupFolders.isEmpty()) return@withContext Result.success()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
 
-            // Update status to Scanning
-            setForeground(createForegroundInfo(0, 0))
-
-            val lastBackupTime = inputData.getLong("last_backup_time", 0L)
-            val newMedia = scanNewMedia(lastBackupTime, backupFolders)
-            
-            if (newMedia.isEmpty()) return@withContext Result.success()
-
-            newMedia.forEachIndexed { index, file ->
-                val currentCount = index + 1
-                val totalCount = newMedia.size
-                
-                // Set progress for UI
-                setProgress(workDataOf(
-                    "progress" to index.toFloat() / totalCount, 
-                    "fileName" to file.name,
-                    "current" to currentCount,
-                    "total" to totalCount
-                ))
-                
-                // Show notification "File X of Y"
-                setForeground(createForegroundInfo(currentCount, totalCount))
-                
-                // Upload and wait for it to be registered
-                driveRepository.uploadFile(file.absolutePath, file.name)
-                
-                // Add a small delay between starting uploads to prevent spamming the system
-                // and allow TDLib to process the file metadata
-                delay(2000)
-                
-                // Note: We don't wait for completion here because uploads can be very slow.
-                // We just ensure we don't spam the initial SendMessage requests.
+            if (backupFolders.isEmpty()) {
+                recordHistory(secureSettings, "Skipped", "No backup folders selected")
+                return@withContext Result.success()
             }
-            
-            secureSettings.saveLong("last_backup_time", System.currentTimeMillis())
-            Result.success()
+
+            // Wait briefly for the authenticated Telegram Saved Messages chat.
+            val chatReady = withTimeoutOrNull(SESSION_TIMEOUT_MS) {
+                driveRepository.getSavedMessagesChatIdFlow().first { it != 0L }
+            } != null
+
+            if (!chatReady) {
+                recordHistory(secureSettings, "Waiting", "Telegram session is not ready")
+                return@withContext Result.retry()
+            }
+
+            setForeground(createForegroundInfo("Scanning selected folders", 0, 0, 0, true))
+            val completedKeys = secureSettings.getStringList(COMPLETED_KEYS).toMutableSet()
+            val files = scanFolders(backupFolders)
+                .filter { it.isFile && it.canRead() }
+                .distinctBy { it.absolutePath }
+                .sortedBy { it.lastModified() }
+                .filter { fingerprint(it) !in completedKeys }
+
+            if (files.isEmpty()) {
+                secureSettings.saveLong("last_backup_time", System.currentTimeMillis())
+                recordHistory(secureSettings, "Completed", "No new or changed files found")
+                setForeground(createForegroundInfo("Backup is up to date", 0, 0, 0, false))
+                return@withContext Result.success()
+            }
+
+            var uploaded = 0
+            var failed = 0
+            var lastFailedName: String? = null
+
+            files.forEachIndexed { index, file ->
+                if (isStopped) return@withContext Result.retry()
+
+                val current = index + 1
+                val progress = workDataOf(
+                    "progress" to ((uploaded + failed).toFloat() / files.size),
+                    "fileName" to file.name,
+                    "current" to current,
+                    "total" to files.size,
+                    "uploaded" to uploaded,
+                    "failed" to failed
+                )
+                setProgress(progress)
+                setForeground(createForegroundInfo(file.name, current, files.size, uploaded, false, failed))
+
+                val uploadSucceeded = if (file.length() > FileUtils.MAX_FILE_SIZE) {
+                    // The current backup flow cannot safely await the multi-part upload lifecycle.
+                    false
+                } else {
+                    uploadAndAwait(file, driveRepository, transferRepository)
+                }
+
+                if (uploadSucceeded) {
+                    uploaded++
+                    val key = fingerprint(file)
+                    completedKeys.add(key)
+                    secureSettings.saveStringList(
+                        COMPLETED_KEYS,
+                        completedKeys.toList().takeLast(MAX_TRACKED_FILES)
+                    )
+                    recordHistory(secureSettings, "Uploaded", file.name)
+                } else {
+                    failed++
+                    lastFailedName = file.name
+                    recordHistory(secureSettings, "Failed", file.name)
+                }
+
+                setProgress(
+                    workDataOf(
+                        "progress" to ((uploaded + failed).toFloat() / files.size),
+                        "fileName" to file.name,
+                        "current" to current,
+                        "total" to files.size,
+                        "uploaded" to uploaded,
+                        "failed" to failed
+                    )
+                )
+                setForeground(
+                    createForegroundInfo(
+                        if (failed > 0) "Uploaded $uploaded · Failed $failed" else "Uploaded $uploaded files",
+                        current,
+                        files.size,
+                        uploaded,
+                        false,
+                        failed
+                    )
+                )
+            }
+
+            if (failed > 0) {
+                recordHistory(secureSettings, "Retry scheduled", lastFailedName ?: "$failed files failed")
+                Result.retry()
+            } else {
+                secureSettings.saveLong("last_backup_time", System.currentTimeMillis())
+                recordHistory(secureSettings, "Completed", "$uploaded files uploaded")
+                setProgress(
+                    workDataOf(
+                        "progress" to 1f,
+                        "current" to files.size,
+                        "total" to files.size,
+                        "uploaded" to uploaded,
+                        "failed" to 0
+                    )
+                )
+                Result.success()
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
+            recordHistory(secureSettings, "Error", e.message ?: e.javaClass.simpleName)
             Result.retry()
         }
     }
 
-    private fun createForegroundInfo(current: Int, total: Int): ForegroundInfo {
-        createNotificationChannel()
-        val title = applicationContext.getString(R.string.auto_backup)
-        val content = if (total > 0) {
-            applicationContext.getString(R.string.backing_up_media_count, current, total)
-        } else {
-            applicationContext.getString(R.string.scanning_media)
+    private suspend fun uploadAndAwait(
+        file: File,
+        driveRepository: DriveRepository,
+        transferRepository: TransferRepository
+    ): Boolean {
+        val oldIds = transferRepository.transfers.value.keys.toSet()
+        driveRepository.uploadFile(file.absolutePath, file.name)
+
+        val terminal = withTimeoutOrNull(UPLOAD_TIMEOUT_MS) {
+            transferRepository.transfers.first { transfers ->
+                transfers.values.any { transfer ->
+                    transfer.localPath == file.absolutePath &&
+                        transfer.remoteUniqueId !in oldIds &&
+                        (transfer.status == TransferRepository.Status.COMPLETED ||
+                            transfer.status == TransferRepository.Status.FAILED ||
+                            transfer.status == TransferRepository.Status.CANCELLED ||
+                            transfer.status.startsWith("Failed"))
+                }
+            }.values.firstOrNull { transfer ->
+                transfer.localPath == file.absolutePath &&
+                    transfer.remoteUniqueId !in oldIds &&
+                    (transfer.status == TransferRepository.Status.COMPLETED ||
+                        transfer.status == TransferRepository.Status.FAILED ||
+                        transfer.status == TransferRepository.Status.CANCELLED ||
+                        transfer.status.startsWith("Failed"))
+            }
         }
-        
+
+        return terminal?.status == TransferRepository.Status.COMPLETED
+    }
+
+    private fun createForegroundInfo(
+        detail: String,
+        current: Int,
+        total: Int,
+        uploaded: Int,
+        indeterminate: Boolean,
+        failed: Int = 0
+    ): ForegroundInfo {
+        createNotificationChannel()
+        val openAppIntent = PendingIntent.getActivity(
+            applicationContext,
+            0,
+            Intent(applicationContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+        )
+
+        val content = when {
+            total == 0 -> detail
+            else -> "$detail · $uploaded uploaded · $failed failed"
+        }
+
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setContentTitle(title)
-            .setTicker(title)
+            .setContentTitle(applicationContext.getString(R.string.auto_backup))
             .setContentText(content)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(content))
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setOngoing(true)
-            .setProgress(total, current, total == 0)
+            .setContentIntent(openAppIntent)
+            .setOngoing(total > 0 || indeterminate)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setProgress(total, current.coerceAtMost(total), indeterminate)
             .build()
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            ForegroundInfo(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
         } else {
             ForegroundInfo(NOTIFICATION_ID, notification)
         }
@@ -122,58 +275,52 @@ class MediaBackupWorker(
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val name = applicationContext.getString(R.string.auto_backup)
-            val importance = NotificationManager.IMPORTANCE_LOW
-            val channel = NotificationChannel(CHANNEL_ID, name, importance)
-            val notificationManager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.createNotificationChannel(channel)
+            val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Backup activity",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Shows live progress and results of automatic cloud backups"
+                setShowBadge(true)
+            }
+            manager.createNotificationChannel(channel)
         }
     }
 
-    private fun scanNewMedia(sinceTimestamp: Long, folders: List<String>): List<File> {
-        val files = mutableListOf<File>()
-        
-        // 1. Scan via MediaStore (fast for Gallery folders)
-        val projection = arrayOf(MediaStore.Images.Media.DATA)
-        val selection = "${MediaStore.Images.Media.DATE_MODIFIED} > ?"
-        val selectionArgs = arrayOf((sinceTimestamp / 1000).toString())
-
-        val mediaUris = listOf(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-        )
-
-        mediaUris.forEach { uri ->
-            applicationContext.contentResolver.query(uri, projection, selection, selectionArgs, null)?.use { cursor ->
-                val dataIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATA)
-                while (cursor.moveToNext()) {
-                    val path = cursor.getString(dataIndex)
-                    if (folders.any { path.startsWith(it) }) {
-                        files.add(File(path))
-                    }
-                }
+    private fun scanFolders(folders: List<String>): List<File> {
+        val result = mutableListOf<File>()
+        folders.forEach { path ->
+            val root = File(path)
+            if (root.exists() && root.isDirectory && root.canRead()) {
+                scanFolderRecursive(root, result)
             }
         }
-
-        // 2. Scan recursively for all files in the selected folders (handles non-media and sub-folders)
-        folders.forEach { folderPath ->
-            val rootFolder = File(folderPath)
-            if (rootFolder.exists() && rootFolder.isDirectory) {
-                scanFolderRecursive(rootFolder, sinceTimestamp, files)
-            }
-        }
-        
-        return files.distinctBy { it.absolutePath }.sortedBy { it.lastModified() }
+        return result
     }
 
-    private fun scanFolderRecursive(folder: File, sinceTimestamp: Long, resultList: MutableList<File>) {
-        folder.listFiles()?.forEach { file ->
+    private fun scanFolderRecursive(folder: File, result: MutableList<File>) {
+        val children = folder.listFiles() ?: return
+        children.forEach { file ->
+            if (file.name.startsWith(".")) return@forEach
             if (file.isDirectory) {
-                scanFolderRecursive(file, sinceTimestamp, resultList)
-            } else if (file.isFile && file.lastModified() > sinceTimestamp) {
-                resultList.add(file)
+                scanFolderRecursive(file, result)
+            } else if (file.isFile && file.canRead()) {
+                result.add(file)
             }
         }
+    }
+
+    private fun fingerprint(file: File): String {
+        val raw = "${file.absolutePath}|\u0000|${file.length()}|\u0000|${file.lastModified()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun recordHistory(settings: SecureSettings, status: String, detail: String) {
+        val entry = "${System.currentTimeMillis()}|${status.take(32)}|${detail.replace("|", " ").take(180)}"
+        val history = settings.getStringList(HISTORY_KEY).toMutableList()
+        history.add(entry)
+        settings.saveStringList(HISTORY_KEY, history.takeLast(MAX_HISTORY))
     }
 }

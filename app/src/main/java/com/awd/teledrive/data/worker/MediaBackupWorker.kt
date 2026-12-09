@@ -94,10 +94,22 @@ class MediaBackupWorker(
             }
 
             setForeground(createForegroundInfo("Scanning selected folders", 0, 0, 0, true))
+            val readableFolders = backupFolders.filter { path ->
+                val folder = File(path)
+                folder.exists() && folder.isDirectory && folder.canRead() && folder.listFiles() != null
+            }
+            if (readableFolders.isEmpty()) {
+                recordHistory(secureSettings, "Permission needed", "Selected folders are unavailable or not readable")
+                return@withContext Result.retry()
+            }
+            if (readableFolders.size != backupFolders.size) {
+                recordHistory(secureSettings, "Warning", "${backupFolders.size - readableFolders.size} selected folder(s) could not be read")
+            }
+
             val lastBackupTime = secureSettings.getLong("last_backup_time", 0L)
             val completedKeys = secureSettings.getStringList(COMPLETED_KEYS).toMutableSet()
             val skippedKeys = secureSettings.getStringList(SKIPPED_KEYS).toMutableSet()
-            val files = scanFolders(backupFolders)
+            val files = scanFolders(readableFolders)
                 .filter { it.isFile && it.canRead() }
                 .distinctBy { it.absolutePath }
                 .sortedBy { it.lastModified() }

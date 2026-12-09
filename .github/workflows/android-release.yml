@@ -47,32 +47,19 @@ jobs:
             openssl enc -d -aes-256-cbc -pbkdf2 -in teledrive-signing-key.jks.enc -out app/release.jks -pass env:BACKUP_PASSWORD
           else
             echo "Creating the signing key for the first time..."
-            KEY_PASS="$(openssl rand -hex 24)"
             keytool -genkeypair -v -keystore app/release.jks -storetype JKS \
               -alias teledrive -keyalg RSA -keysize 3072 -validity 10000 \
               -dname "CN=TeleDrive Android, OU=Release, O=TeleDrive, L=Chattogram, C=BD" \
-              -storepass "$KEY_PASS" -keypass "$KEY_PASS"
+              -storepass "$BACKUP_PASSWORD" -keypass "$BACKUP_PASSWORD"
             openssl enc -aes-256-cbc -salt -pbkdf2 -in app/release.jks \
               -out teledrive-signing-key.jks.enc -pass env:BACKUP_PASSWORD
             gh release create signing-key-backup teledrive-signing-key.jks.enc \
               --title "Encrypted TeleDrive signing key backup" \
-              --notes "Encrypted release-signing key backup. Keep KEYSTORE_BACKUP_PASSWORD safe."
-            echo "KEY_PASS=$KEY_PASS" >> "$GITHUB_ENV"
+              --notes "Encrypted signing-key backup. Decryption requires the private KEYSTORE_BACKUP_PASSWORD repository secret."
           fi
 
-          if [[ -z "${KEY_PASS:-}" ]]; then
-            # The password is stored alongside the encrypted key in the release notes? No.
-            # Retrieve it from the encrypted backup metadata file.
-            if ! gh release download signing-key-backup --pattern teledrive-signing-meta.txt --dir .; then
-              echo "Signing-key metadata is missing; refusing to create a different signing identity."
-              exit 1
-            fi
-            openssl enc -d -aes-256-cbc -pbkdf2 -in teledrive-signing-meta.txt.enc -out teledrive-signing-meta.txt -pass env:BACKUP_PASSWORD
-            source teledrive-signing-meta.txt
-          fi
-
-          echo "KEY_STORE_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
-          echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          echo "KEY_STORE_PASSWORD=$BACKUP_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$BACKUP_PASSWORD" >> "$GITHUB_ENV"
           echo "KEYSTORE_PATH=release.jks" >> "$GITHUB_ENV"
           echo "ALIAS=teledrive" >> "$GITHUB_ENV"
 

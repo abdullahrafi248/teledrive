@@ -173,7 +173,7 @@ class MediaBackupWorker(
                 )
                 setForeground(
                     createForegroundInfo(
-                        if (failed > 0) "Uploaded $uploaded · Failed $failed" else "Uploaded $uploaded files",
+                        if (uploadSucceeded) "Uploaded: ${file.name}" else "Failed: ${file.name}",
                         current,
                         files.size,
                         uploaded,

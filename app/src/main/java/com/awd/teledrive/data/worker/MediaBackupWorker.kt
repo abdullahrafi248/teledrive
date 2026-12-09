@@ -94,12 +94,18 @@ class MediaBackupWorker(
             }
 
             setForeground(createForegroundInfo("Scanning selected folders", 0, 0, 0, true))
+            val lastBackupTime = secureSettings.getLong("last_backup_time", 0L)
             val completedKeys = secureSettings.getStringList(COMPLETED_KEYS).toMutableSet()
             val skippedKeys = secureSettings.getStringList(SKIPPED_KEYS).toMutableSet()
             val files = scanFolders(backupFolders)
                 .filter { it.isFile && it.canRead() }
                 .distinctBy { it.absolutePath }
                 .sortedBy { it.lastModified() }
+                .filter { file ->
+                    file.lastModified() > lastBackupTime ||
+                        fingerprint(file) in completedKeys ||
+                        fingerprint(file) in skippedKeys
+                }
                 .filter { fingerprint(it) !in completedKeys && fingerprint(it) !in skippedKeys }
 
             if (files.isEmpty()) {
@@ -182,6 +188,8 @@ class MediaBackupWorker(
                 Result.retry()
             } else {
                 secureSettings.saveLong("last_backup_time", System.currentTimeMillis())
+                secureSettings.saveStringList(COMPLETED_KEYS, emptyList())
+                secureSettings.saveStringList(SKIPPED_KEYS, emptyList())
                 recordHistory(secureSettings, "Completed", "$uploaded files uploaded · $skipped skipped")
                 setProgress(
                     workDataOf(

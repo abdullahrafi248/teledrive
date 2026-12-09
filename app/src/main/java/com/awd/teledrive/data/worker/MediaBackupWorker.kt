@@ -45,6 +45,7 @@ class MediaBackupWorker(
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "backup_channel"
         private const val COMPLETED_KEYS = "backup_completed_keys"
+        private const val SKIPPED_KEYS = "backup_skipped_keys"
         private const val HISTORY_KEY = "backup_history"
         private const val MAX_HISTORY = 100
         private const val MAX_TRACKED_FILES = 5000
@@ -94,11 +95,12 @@ class MediaBackupWorker(
 
             setForeground(createForegroundInfo("Scanning selected folders", 0, 0, 0, true))
             val completedKeys = secureSettings.getStringList(COMPLETED_KEYS).toMutableSet()
+            val skippedKeys = secureSettings.getStringList(SKIPPED_KEYS).toMutableSet()
             val files = scanFolders(backupFolders)
                 .filter { it.isFile && it.canRead() }
                 .distinctBy { it.absolutePath }
                 .sortedBy { it.lastModified() }
-                .filter { fingerprint(it) !in completedKeys }
+                .filter { fingerprint(it) !in completedKeys && fingerprint(it) !in skippedKeys }
 
             if (files.isEmpty()) {
                 secureSettings.saveLong("last_backup_time", System.currentTimeMillis())
@@ -109,6 +111,7 @@ class MediaBackupWorker(
 
             var uploaded = 0
             var failed = 0
+            var skipped = 0
             var lastFailedName: String? = null
 
             files.forEachIndexed { index, file ->
@@ -126,16 +129,20 @@ class MediaBackupWorker(
                 setProgress(progress)
                 setForeground(createForegroundInfo(file.name, current, files.size, uploaded, false, failed))
 
-                val uploadSucceeded = if (file.length() > FileUtils.MAX_FILE_SIZE) {
-                    // The current backup flow cannot safely await the multi-part upload lifecycle.
-                    false
-                } else {
-                    uploadAndAwait(file, driveRepository, transferRepository)
+                val fileKeyBeforeUpload = fingerprint(file)
+                if (file.length() > FileUtils.MAX_FILE_SIZE) {
+                    skipped++
+                    skippedKeys.add(fileKeyBeforeUpload)
+                    secureSettings.saveStringList(SKIPPED_KEYS, skippedKeys.toList().takeLast(MAX_TRACKED_FILES))
+                    recordHistory(secureSettings, "Skipped", "${file.name} · over the automatic single-file size limit")
+                    return@forEachIndexed
                 }
+
+                val uploadSucceeded = uploadAndAwait(file, driveRepository, transferRepository)
 
                 if (uploadSucceeded) {
                     uploaded++
-                    val key = fingerprint(file)
+                    val key = fileKeyBeforeUpload
                     completedKeys.add(key)
                     secureSettings.saveStringList(
                         COMPLETED_KEYS,
@@ -175,7 +182,7 @@ class MediaBackupWorker(
                 Result.retry()
             } else {
                 secureSettings.saveLong("last_backup_time", System.currentTimeMillis())
-                recordHistory(secureSettings, "Completed", "$uploaded files uploaded")
+                recordHistory(secureSettings, "Completed", "$uploaded files uploaded · $skipped skipped")
                 setProgress(
                     workDataOf(
                         "progress" to 1f,

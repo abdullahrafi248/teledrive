@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -37,13 +38,27 @@ class BackupViewModel @Inject constructor(
     private val _backupFolders = MutableStateFlow(secureSettings.getStringList("backup_folders"))
     val backupFolders = _backupFolders.asStateFlow()
 
+    private val _backupHistory = MutableStateFlow(secureSettings.getStringList("backup_history").takeLast(100).reversed())
+    val backupHistory = _backupHistory.asStateFlow()
+
     private val _feedback = MutableSharedFlow<BackupFeedback>()
     val feedback: SharedFlow<BackupFeedback> = _feedback.asSharedFlow()
 
     val isBackupWifiOnly = settingsRepository.isBackupWifiOnlyEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
-    val backupWorkInfo = workerManager.getBackupWorkInfo()
+    // Observe both scheduled and user-triggered backup jobs.
+    val backupWorkInfo = combine(
+        workerManager.getBackupWorkInfo(),
+        workerManager.getManualBackupWorkInfo()
+    ) { scheduled, manual ->
+        (scheduled + manual).distinctBy { it.id }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun refreshBackupHistory() {
+        _backupHistory.value = secureSettings.getStringList("backup_history").takeLast(100).reversed()
+        _lastBackupTime.value = secureSettings.getLong("last_backup_time", 0L)
+    }
 
     fun setAutoBackupEnabled(enabled: Boolean) {
         settingsRepository.setAutoBackupEnabled(enabled)
@@ -52,7 +67,6 @@ class BackupViewModel @Inject constructor(
 
     fun setBackupWifiOnly(enabled: Boolean) {
         settingsRepository.setBackupWifiOnlyEnabled(enabled)
-        // Reschedule to apply constraints
         if (isAutoBackupEnabled.value) {
             workerManager.scheduleBackup(true)
         }
@@ -60,9 +74,7 @@ class BackupViewModel @Inject constructor(
 
     fun toggleBackupFolder(path: String) {
         val current = _backupFolders.value.toMutableList()
-        if (current.contains(path)) current.remove(path)
-        else current.add(path)
-        
+        if (current.contains(path)) current.remove(path) else current.add(path)
         _backupFolders.value = current
         secureSettings.saveStringList("backup_folders", current)
     }
@@ -79,14 +91,10 @@ class BackupViewModel @Inject constructor(
 
     fun triggerManualBackup() {
         if (_backupFolders.value.isEmpty()) {
-            viewModelScope.launch {
-                _feedback.emit(BackupFeedback.NoFolders)
-            }
+            viewModelScope.launch { _feedback.emit(BackupFeedback.NoFolders) }
             return
         }
-        viewModelScope.launch {
-            _feedback.emit(BackupFeedback.Starting)
-        }
+        viewModelScope.launch { _feedback.emit(BackupFeedback.Starting) }
         workerManager.triggerOneTimeBackup()
     }
 }

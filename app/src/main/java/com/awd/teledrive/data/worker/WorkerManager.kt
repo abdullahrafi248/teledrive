@@ -1,6 +1,7 @@
 package com.awd.teledrive.data.worker
 
 import android.content.Context
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -24,65 +25,71 @@ class TeleDriveWorkerManager @Inject constructor(
 ) {
     fun scheduleBackup(enabled: Boolean) {
         try {
+            val workManager = WorkManager.getInstance(context)
             if (!enabled) {
-                WorkManager.getInstance(context).cancelUniqueWork("media_backup_worker")
+                workManager.cancelUniqueWork("media_backup_worker")
+                workManager.cancelUniqueWork("manual_backup_worker")
                 return
             }
 
-            val lastBackupTime = secureSettings.getLong("last_backup_time", 0L)
-            val data = Data.Builder()
-                .putLong("last_backup_time", lastBackupTime)
-                .build()
-                
             val isWifiOnly = settingsRepository.isBackupWifiOnlyEnabled.value
             val networkType = if (isWifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
 
+            // No charging or battery-not-low requirement: Android may run this in
+            // the background whenever the selected network constraint is met.
             val backupRequest = PeriodicWorkRequestBuilder<MediaBackupWorker>(1, TimeUnit.HOURS)
-                .setInputData(data)
+                .setInputData(
+                    Data.Builder()
+                        .putLong("scheduled_at", System.currentTimeMillis())
+                        .build()
+                )
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(networkType)
-                        .setRequiresBatteryNotLow(true)
                         .build()
+                )
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    30,
+                    TimeUnit.SECONDS
                 )
                 .build()
 
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            workManager.enqueueUniquePeriodicWork(
                 "media_backup_worker",
-                ExistingPeriodicWorkPolicy.UPDATE, // Update to force refresh
+                ExistingPeriodicWorkPolicy.UPDATE,
                 backupRequest
             )
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.e("TeleDriveWorkerManager", "Unable to schedule backup", e)
         }
     }
 
     fun triggerOneTimeBackup() {
         try {
-            val lastBackupTime = secureSettings.getLong("last_backup_time", 0L)
-            val data = Data.Builder()
-                .putLong("last_backup_time", lastBackupTime)
-                .build()
-
             val isWifiOnly = settingsRepository.isBackupWifiOnlyEnabled.value
             val networkType = if (isWifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
 
             val backupRequest = OneTimeWorkRequestBuilder<MediaBackupWorker>()
-                .setInputData(data)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(networkType)
                         .build()
                 )
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    30,
+                    TimeUnit.SECONDS
+                )
                 .build()
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 "manual_backup_worker",
-                ExistingWorkPolicy.REPLACE,
+                ExistingWorkPolicy.KEEP,
                 backupRequest
             )
         } catch (e: Exception) {
-            e.printStackTrace()
+            android.util.Log.e("TeleDriveWorkerManager", "Unable to start manual backup", e)
         }
     }
 
@@ -99,5 +106,9 @@ class TeleDriveWorkerManager @Inject constructor(
 
     fun getBackupWorkInfo(): kotlinx.coroutines.flow.Flow<List<WorkInfo>> {
         return WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow("media_backup_worker")
+    }
+
+    fun getManualBackupWorkInfo(): kotlinx.coroutines.flow.Flow<List<WorkInfo>> {
+        return WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow("manual_backup_worker")
     }
 }

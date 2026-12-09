@@ -11,7 +11,6 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
-import com.awd.teledrive.data.secure.SecureSettings
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
@@ -20,7 +19,6 @@ import javax.inject.Singleton
 @Singleton
 class TeleDriveWorkerManager @Inject constructor(
     @param:ApplicationContext private val context: Context,
-    private val secureSettings: SecureSettings,
     private val settingsRepository: com.awd.teledrive.data.repository.SettingsRepository
 ) {
     fun scheduleBackup(enabled: Boolean) {
